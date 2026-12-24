@@ -247,8 +247,8 @@ if [[ $(wc -l <"$RESOURCE_LOG") -le 1 ]]; then
 else
   awk -F',' '
   NR>1 {
-    cpu[$2] = (cpu[$2] > $3 ? cpu[$2] : $3)
-    mem[$2] = (mem[$2] > $4 ? mem[$2] : $4)
+    cpu[$2] = (cpu[$2] + 0 > $3 + 0 ? cpu[$2] : $3)
+    mem[$2] = (mem[$2] + 0 > $4 + 0 ? mem[$2] : $4)
   }
   END {
     for (p in cpu)
@@ -326,8 +326,8 @@ calculate_stats() {
     local REGEX=$(echo "$POD_NAMES" | xargs | tr ' ' '|')
     
     # Calculate aggregate peaks for scaling math
-    TOTAL_PEAK_CPU=$(awk -F',' -v regex="$REGEX" 'NR>1 && $2 ~ regex {cpu[$2] = (cpu[$2] > $3 ? cpu[$2] : $3)} END {for (p in cpu) sum += cpu[p]; print sum}' "$RESOURCE_LOG")
-    TOTAL_PEAK_MEM=$(awk -F',' -v regex="$REGEX" 'NR>1 && $2 ~ regex {mem[$2] = (mem[$2] > $4 ? mem[$2] : $4)} END {for (p in mem) sum += mem[p]; print sum}' "$RESOURCE_LOG")
+    TOTAL_PEAK_CPU=$(awk -F',' -v regex="$REGEX" 'NR>1 && $2 ~ regex {cpu[$2] = (cpu[$2] + 0 > $3 + 0 ? cpu[$2] : $3)} END {for (p in cpu) sum += cpu[p]; print sum}' "$RESOURCE_LOG")
+    TOTAL_PEAK_MEM=$(awk -F',' -v regex="$REGEX" 'NR>1 && $2 ~ regex {mem[$2] = (mem[$2] + 0 > $4 + 0 ? mem[$2] : $4)} END {for (p in mem) sum += mem[p]; print sum}' "$RESOURCE_LOG")
   fi
 
   # =====================================================
@@ -339,12 +339,18 @@ calculate_stats() {
   CPU_LIM_RECOMMENDED="N/A"
   MEM_REQ_RECOMMENDED="N/A"
   MEM_LIM_RECOMMENDED="N/A"
-  COST_SAVINGS_PERCENT=0
+  COST_CHANGE_PERCENT=0
   
   if [[ $POD_COUNT -gt 0 && $TOTAL_PEAK_CPU -gt 0 ]]; then
-    # Calculate Ideal Pods: (Total Peak CPU / Target Utilization)
-    IDEAL_POD_COUNT=$(awk -v total_cpu="$TOTAL_PEAK_CPU" -v target="$TARGET_CPU_UTIL" 'BEGIN {print int((total_cpu/target) + 0.99)}')
-    [[ $IDEAL_POD_COUNT -lt 1 ]] && IDEAL_POD_COUNT=1
+    # CPU one pod requests, summed over its containers, in millicores ("100m" or "0.1")
+    CPU_REQUEST=$($K_CMD get pods $(echo $POD_NAMES | awk '{print $1}') -o jsonpath='{range .spec.containers[*]}{.resources.requests.cpu}{"\n"}{end}' 2>/dev/null | \
+      awk '/m$/ {sum += $1; next} {sum += $1 * 1000} END {print int(sum)}')
+
+    # Calculate Ideal Pods like the HPA does: total CPU / (CPU request x target utilization), rounded up
+    if [[ "${CPU_REQUEST:-0}" -gt 0 ]]; then
+      IDEAL_POD_COUNT=$(awk -v total_cpu="$TOTAL_PEAK_CPU" -v request="$CPU_REQUEST" -v target="$TARGET_CPU_UTIL" 'BEGIN {n = total_cpu * 100 / (request * target); print (n > int(n)) ? int(n) + 1 : int(n)}')
+      [[ $IDEAL_POD_COUNT -lt 1 ]] && IDEAL_POD_COUNT=1
+    fi
     
     # Calculate Resources per Pod
     local CPU_PER_POD=$(awk -v total_cpu="$TOTAL_PEAK_CPU" -v pods="$POD_COUNT" 'BEGIN {print total_cpu/pods}')
@@ -356,8 +362,8 @@ calculate_stats() {
     MEM_REQ_RECOMMENDED=$(awk -v mem="$MEM_PER_POD" 'BEGIN {printf "%.0fMi", mem * 1.2}')
     MEM_LIM_RECOMMENDED=$(awk -v mem="$MEM_PER_POD" 'BEGIN {printf "%.0fMi", mem * 1.5}')
     
-    # Calculate Savings
-    COST_SAVINGS_PERCENT=$(awk -v cur="$POD_COUNT" -v ideal="$IDEAL_POD_COUNT" 'BEGIN {printf "%.1f", ((cur - ideal) / cur) * 100}')
+    # Calculate cost change: positive means more pods, so a higher cost
+    COST_CHANGE_PERCENT=$(awk -v cur="$POD_COUNT" -v ideal="$IDEAL_POD_COUNT" 'BEGIN {printf "%+.1f", ((ideal - cur) / cur) * 100}')
   fi
 
   echo ""
@@ -369,7 +375,7 @@ calculate_stats() {
   echo "• Current State: $POD_COUNT pods | Total Peak CPU: ${TOTAL_PEAK_CPU}m | Total Peak Mem: ${TOTAL_PEAK_MEM}Mi"
   echo "• Recommended  : $IDEAL_POD_COUNT pods"
   echo "• Resources/Pod: CPU Req/Lim: $CPU_REQ_RECOMMENDED / $CPU_LIM_RECOMMENDED | Mem Req/Lim: $MEM_REQ_RECOMMENDED / $MEM_LIM_RECOMMENDED"
-  echo "• Est. Savings : ${COST_SAVINGS_PERCENT}%"
+  echo "• Cost change  : ${COST_CHANGE_PERCENT}%"
   echo "=============================================="
 }
 
@@ -402,7 +408,7 @@ CALCULATED METRICS:
 DETERMINISTIC RECOMMENDATIONS (Use these in your report):
 1. HORIZONTAL SCALING:
    - Recommended: $IDEAL_POD_COUNT pods (Targeting ${TARGET_CPU_UTIL}% CPU utilization)
-   - Estimated Savings: ${COST_SAVINGS_PERCENT}%
+   - Estimated Cost Change: ${COST_CHANGE_PERCENT}%
 
 2. VERTICAL SCALING:
    - CPU Request/Limit: $CPU_REQ_RECOMMENDED / $CPU_LIM_RECOMMENDED
@@ -412,7 +418,7 @@ Write a concise report following this structure:
 1. MISSED REQUESTS: Analysis of failures.
 2. HORIZONTAL SCALING: Recommendation based on the calculated $IDEAL_POD_COUNT pods.
 3. VERTICAL SCALING: Justify the resource recommendations.
-4. ESTIMATED SAVINGS: Explain the ${COST_SAVINGS_PERCENT}% savings/cost impact.
+4. COST IMPACT: Explain the ${COST_CHANGE_PERCENT}% cost change.
 
 Monthly cost estimate: Assuming \$0.05/pod/hour, current cost is \$$(awk -v p="$POD_COUNT" 'BEGIN {printf "%.2f", p * 0.05 * 24 * 30}') vs optimized \$$(awk -v p="$IDEAL_POD_COUNT" 'BEGIN {printf "%.2f", p * 0.05 * 24 * 30}').
 

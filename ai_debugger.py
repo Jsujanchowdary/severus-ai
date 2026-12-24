@@ -16,12 +16,15 @@ import requests
 
 SUPPORTED_EXTENSIONS = {
     '.py', '.sh', '.bash', '.js', '.ts', '.java', '.go', '.yaml', '.yml',
-    '.json', '.groovy', '.tf', '.sql', '.md', '.txt', 'Jenkinsfile'
+    '.json', '.groovy', '.tf', '.sql', '.toml', '.ini', '.tpl', '.conf'
 }
+
+# Files without a telling extension. Other .txt and .md files are notes and logs, not code.
+SUPPORTED_NAMES = {'jenkinsfile', 'dockerfile', 'makefile', 'requirements.txt'}
 
 SKIP_DIRS = {
     '.git', 'node_modules', 'venv', '.venv', '__pycache__',
-    'dist', 'build', 'target', '.idea', '.vscode', 'helm'
+    'dist', 'build', 'target', '.idea', '.vscode'
 }
 
 MAX_FILE_SIZE = 1024 * 1024  # 1 MB
@@ -46,7 +49,7 @@ class CodebaseIngester:
                 if file in exclude_files or file == "report.txt" or file.endswith(".log"):
                     continue
 
-                if path.suffix.lower() not in SUPPORTED_EXTENSIONS and file != "Jenkinsfile":
+                if path.suffix.lower() not in SUPPORTED_EXTENSIONS and file.lower() not in SUPPORTED_NAMES:
                     continue
                 if path.stat().st_size > MAX_FILE_SIZE:
                     continue
@@ -65,45 +68,115 @@ class CodebaseIngester:
 
 # ---------------- LOG PARSER ---------------- #
 
-def extract_runtime_error(log_text):
-    """
-    Extracts concrete runtime errors from Jenkins logs
-    """
-    patterns = [
-        r'line \d+: (\w+): command not found',
-        r'(\w+): command not found',
-        r'NameError: name \'(\w+)\' is not defined',
-        r'File ".*?", line \d+, in .*?\n\s+(\w+)', # Captures the failing line content
-        r'ImportError: No module named (\w+)',
-        r'ModuleNotFoundError: No module named \'(\w+)\'',
-        r'No such file or directory.*?(\w+\.\w+)',
-        r'SyntaxError:.*?(\w+)',
-        r'AttributeError:.*?object has no attribute \'(\w+)\'',
-        r'Exception: (.+)',
-    ]
+STAGE_MARKER = "[Pipeline] { ("
 
-    for pattern in patterns:
-        match = re.search(pattern, log_text)
-        if match:
-            return match.group(1)
+# Places the log states outright, such as a Python traceback or "path/file.yaml:12:5"
+LOCATION_PATTERNS = [
+    r'File "(?P<path>[^"\n]+)", line (?P<line>\d+)',
+    r'(?P<path>[\w./-]+\.\w+):(?P<line>\d+)(?::\d+)?',
+]
 
+# Names to search the code for when the log doesn't say where the error is
+NAME_PATTERNS = [
+    r"([\w.-]+): command not found",
+    r"(\w+): unbound variable",
+    r"No matching distribution found for ([\w.-]+)",
+    r"No module named '([\w.]+)'",
+    r"name '(\w+)' is not defined",
+    r"No such file or directory: '([^'\n]+)'",
+    r'"/?([^"\s]+)": not found',
+]
+
+
+def failing_stage(log_text):
+    """
+    Returns the part of a Jenkins log that belongs to the stage that failed.
+    Earlier stages can print errors that didn't stop the build.
+    """
+    for end in ("skipped due to earlier failure", "(Declarative: Post Actions)"):
+        if end in log_text:
+            # What is left ends with the marker of the skipped or post stage, so drop that too
+            log_text = log_text.split(end)[0].rpartition(STAGE_MARKER)[0]
+    return log_text.rpartition(STAGE_MARKER)[2]
+
+
+def find_in_repo(path, repo_index):
+    """
+    Matches a path from the log to a file in the repo, as the log may show another root folder
+    """
+    parts = Path(path).parts
+    if 'site-packages' in parts:
+        return None
+    for start in range(len(parts)):
+        tail = parts[start:]
+        matches = [entry for entry in repo_index if Path(entry["file"]).parts[-len(tail):] == tail]
+        if len(matches) == 1:
+            return matches[0]
     return None
+
+
+def locate_from_log(log_text, repo_index):
+    """
+    Finds the places in the repo that the log names, the last one first: in a traceback it is the closest to the error
+    """
+    found = []
+    for pattern in LOCATION_PATTERNS:
+        for match in re.finditer(pattern, log_text):
+            entry = find_in_repo(match["path"], repo_index)
+            line = int(match["line"])
+            if entry and 1 <= line <= len(entry["lines"]):
+                found.append((match.start(), {
+                    "file": entry["file"],
+                    "line": line,
+                    "code": entry["lines"][line - 1].strip()
+                }))
+
+    findings = []
+    for _, finding in sorted(found, key=lambda f: f[0], reverse=True):
+        if finding not in findings:
+            findings.append(finding)
+    return findings
+
+
+def extract_error_name(log_text):
+    """
+    Finds the last name an error complains about, such as an unknown command
+    """
+    matches = [m for pattern in NAME_PATTERNS for m in re.finditer(pattern, log_text)]
+    return max(matches, key=lambda m: m.start())[1] if matches else None
+
+
+def extract_error_message(log_text):
+    """
+    Finds the last line that reads like an error
+    """
+    lines = [line.strip() for line in log_text.splitlines()]
+    errors = [line for line in lines if re.search(r"errors?\b|not found|unbound variable", line, re.IGNORECASE)]
+    return errors[-1] if errors else None
 
 # ---------------- REPO SEARCH ---------------- #
 
-def locate_token_in_repo(token, repo_index):
-    findings = []
+def locate_name_in_repo(name, repo_index):
+    whole_word = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])")
+    return [
+        {"file": entry["file"], "line": number, "code": line.strip()}
+        for entry in repo_index
+        for number, line in enumerate(entry["lines"], start=1)
+        if whole_word.search(line)
+    ]
 
-    for file_entry in repo_index:
-        for idx, line in enumerate(file_entry["lines"], start=1):
-            if token in line:
-                findings.append({
-                    "file": file_entry["file"],
-                    "line": idx,
-                    "code": line.strip()
-                })
 
-    return findings
+def locate_error(log_text, repo_index):
+    """
+    Returns the error and where it is in the repo, most likely place first
+    """
+    stage_log = failing_stage(log_text)
+    name = extract_error_name(stage_log)
+    error = extract_error_message(stage_log) or name
+    findings = locate_from_log(stage_log, repo_index)
+    if not findings and name:
+        findings = locate_name_in_repo(name, repo_index)
+    return error, findings
 
 # ---------------- AI ANALYZER ---------------- #
 
@@ -112,16 +185,11 @@ class OllamaAnalyzer:
         self.url = url.rstrip("/")
         self.model = model
 
-    def analyze(self, error_token, findings, log_content):
+    def analyze(self, error, findings, log_content):
         if not findings:
             return "AI analysis failed: No codebase findings provided."
 
-        # Prioritize source files (non-txt, non-md) for the main error location
         primary_finding = findings[0]
-        for f in findings:
-            if not f['file'].endswith(('.txt', '.md')):
-                primary_finding = f
-                break
 
         context = "\n".join(
             f"{f['file']}:{f['line']} -> {f['code']}"
@@ -130,7 +198,7 @@ class OllamaAnalyzer:
 
         prompt = f"""You are a senior DevOps debugging expert.
 
-Runtime error token: {error_token}
+Error: {error}
 
 Exact source locations:
 {context}
@@ -145,7 +213,7 @@ Respond in this EXACT format:
 ## Error Location
 **File:** {primary_finding['file']}
 **Line Number:** {primary_finding['line']}
-**Error String:** {error_token}
+**Error String:** {error}
 
 ## Issue Analysis
 [Explain WHY this specific line caused the failure]
@@ -219,38 +287,32 @@ All pipeline stages completed successfully. No issues detected.
     log_content = Path(args.log_path).read_text(errors="ignore")
     print(f"✓ Log file loaded: {len(log_content)} characters")
 
-    print("\n🔍 Step 3: Extracting error token...")
-    token = extract_runtime_error(log_content)
-    if not token:
-        report = "## Build Status: FAILURE ❌\n\nNo detectable runtime error pattern found in logs.\nPlease review Jenkins console manually."
+    print("\n🔍 Step 3: Locating the error...")
+    error, findings = locate_error(log_content, ingester.index)
+    if not error and not findings:
+        report = "## Build Status: FAILURE ❌\n\nNo recognizable error found in the log of the failed stage.\nPlease review Jenkins console manually."
         write_report(report, args.output_path)
-        print("⚠️  No error token found")
+        print("⚠️  No error found")
         return
 
-    print(f"✓ Found error token: '{token}'")
-
-    print("\n🎯 Step 4: Locating in codebase...")
-    findings = locate_token_in_repo(token, ingester.index)
+    print(f"✓ Found error: {error}")
 
     automated_block = "\n=== AUTOMATED ERROR LOCATION FINDINGS ===\n"
     for f in findings:
-        automated_block += (
-            f"**FOUND ERROR**: '{token}' in file '{f['file']}' at line {f['line']}\n"
-            f"  Line {f['line']}: {f['code']}\n"
-        )
+        automated_block += f"**{f['file']}:{f['line']}**  {f['code']}\n"
     automated_block += "=" * 80 + "\n\n"
+
+    if not findings:
+        report = f"## Build Status: FAILURE ❌\n\nError: {error}\n\nThe log doesn't point to a place in the codebase.\nThis may be a runtime-only error."
+        write_report(report, args.output_path)
+        print("⚠️  Error not located in codebase")
+        return
 
     print(automated_block)
 
-    if not findings:
-        report = f"## Build Status: FAILURE ❌\n\nError token '{token}' found in logs but not in codebase.\nThis may be a runtime-only error."
-        write_report(automated_block + report, args.output_path)
-        print("⚠️  Token not found in codebase")
-        return
-
-    print(f"\n🧠 Step 5: Analyzing with Ollama ({args.model})...")
+    print(f"\n🧠 Step 4: Analyzing with Ollama ({args.model})...")
     analyzer = OllamaAnalyzer(args.model, args.ollama_url)
-    ai_result = analyzer.analyze(token, findings, log_content)
+    ai_result = analyzer.analyze(error, findings, log_content)
 
     write_report(automated_block + ai_result, args.output_path)
 
